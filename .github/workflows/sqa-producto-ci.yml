@@ -1,0 +1,211 @@
+name: SQA Producto | Push - unitarias, seguridad y evidencias
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SQA_SUITE_SHA: 53a536c269362e2de7ffc9b6732a99e828b04294
+
+jobs:
+  unitarias-java:
+    name: Unidad / JUnit con Mockito (sin SUT real ni archivos JSON)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: puppyhugs-backend/pom.xml
+      - name: Ejecutar pruebas unitarias de la replica, sin modificar produccion
+        id: pruebas
+        shell: bash
+        run: |
+          set +e
+          mvn -B -ntp -f puppyhugs-backend/pom.xml '-Dtest=*SqaTest' test
+          code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: Normalizar XML Maven a registros discretos
+        if: always()
+        run: |
+          python3 scripts/sqa_ci/export_metrics.py \
+            --stage java-unitarias \
+            --glob 'puppyhugs-backend/target/surefire-reports/TEST-*.xml' \
+            --exit-code '${{ steps.pruebas.outputs.code }}' \
+            --out reports/unitarias
+          cat reports/unitarias/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Publicar evidencia de unidades y metricas
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqa-stage-unitarias-${{ github.run_id }}
+          path: reports/
+          retention-days: 30
+      - name: Conservar estado real de pruebas
+        if: steps.pruebas.outputs.code != '0'
+        run: exit 1
+
+  seguridad-estatica:
+    name: Seguridad / Controles estaticos de auditoria
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Obtener tests controlados del repositorio SQA
+        uses: actions/checkout@v4
+        with:
+          repository: equipo-t2-sqa-ucab/sqa-puppyhugs-t2
+          ref: ${{ env.SQA_SUITE_SHA }}
+          path: sqa-tools
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Registrar SHA de los instrumentos SQA
+        run: echo "SQA_TESTS_SHA=$(git -C sqa-tools rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Instalar pytest
+        run: python -m pip install pytest
+      - name: Aplicar controles al commit disparador
+        id: pruebas
+        env:
+          PUPPYHUGS_SUT_DIR: ${{ github.workspace }}
+        shell: bash
+        run: |
+          set +e
+          python -m pytest -c sqa-tools/pytest.ini sqa-tools/tests/test_security_static_t2.py \
+            -q --assert=plain --tb=short --junitxml=reports/estatica/pytest.xml
+          code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: Exportar evidencias, incluso cuando se detecta vulnerabilidad
+        if: always()
+        run: |
+          python scripts/sqa_ci/export_metrics.py \
+            --stage seguridad-estatica \
+            --glob 'reports/estatica/pytest.xml' \
+            --exit-code '${{ steps.pruebas.outputs.code }}' \
+            --out reports/estatica
+          cat reports/estatica/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Publicar evidencia estaticas
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqa-stage-estatica-${{ github.run_id }}
+          path: reports/
+          retention-days: 30
+      - name: Propagar incumplimientos a Actions
+        if: steps.pruebas.outputs.code != '0'
+        run: exit 1
+
+  seguridad-http:
+    name: Integracion / Spring Boot real, datos aislados y HTTP
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: equipo-t2-sqa-ucab/sqa-puppyhugs-t2
+          ref: ${{ env.SQA_SUITE_SHA }}
+          path: sqa-tools
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: puppyhugs-backend/pom.xml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Registrar version de las pruebas de seguridad
+        run: echo "SQA_TESTS_SHA=$(git -C sqa-tools rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Dependencias del piloto HTTP
+        run: python -m pip install pytest requests
+      - name: Levantar Spring Boot en sandbox efimero
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/puppyhugs-sqa-db"
+          (cd puppyhugs-backend && \
+            mvn -B -ntp spring-boot:run \
+              "-Dspring-boot.run.arguments=--json.database.path=$RUNNER_TEMP/puppyhugs-sqa-db") \
+            > "$RUNNER_TEMP/puppyhugs-backend.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/puppyhugs-backend.pid"
+          for i in $(seq 1 90); do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/clientes || true)
+            if [ "$code" = "200" ]; then
+              echo "Backend disponible para HTTP aislado"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Backend no disponible en la corrida (incidencia de entorno/arranque)"
+          exit 1
+      - name: Ejecutar pruebas HTTP pertinentes, sin mutaciones
+        id: pruebas
+        env:
+          PUPPYHUGS_API_URL: http://127.0.0.1:8080
+        shell: bash
+        run: |
+          set +e
+          # Se excluye GET /api/pagos: el metodo NO existe; HTTP 405 no prueba falta de auth.
+          python -m pytest -c sqa-tools/pytest.ini sqa-tools/tests/test_security_api_t2.py \
+            --deselect 'sqa-tools/tests/test_security_api_t2.py::test_cs16_endpoint_restringido_rechaza_anonimo[/api/pagos]' \
+            -q --assert=plain --tb=short --junitxml=reports/http/pytest.xml
+          code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: Normalizar XML HTTP
+        if: always()
+        run: |
+          python scripts/sqa_ci/export_metrics.py \
+            --stage seguridad-http \
+            --glob 'reports/http/pytest.xml' \
+            --exit-code '${{ steps.pruebas.outputs.code }}' \
+            --out reports/http
+          cat reports/http/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Subir evidencias HTTP sin logs sensibles del backend
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqa-stage-http-${{ github.run_id }}
+          path: reports/
+          retention-days: 30
+      - name: Propagar incumplimientos HTTP
+        if: steps.pruebas.outputs.code != '0'
+        run: exit 1
+
+  consolidar-evidencia:
+    name: Contrato de datos / CSV + JSONL para futura ingesta Sheets
+    needs: [unitarias-java, seguridad-estatica, seguridad-http]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Descargar evidencias de la corrida (incluso fallidas)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sqa-stage-*-${{ github.run_id }}
+          path: input
+          merge-multiple: true
+      - name: Unificar resultados sin IA
+        run: |
+          python3 scripts/sqa_ci/merge_metrics.py input reportes-consolidados
+          echo '### Contrato de evidencias SQA' >> "$GITHUB_STEP_SUMMARY"
+          echo "Se generaron CSV/JSONL para la corrida $GITHUB_RUN_ID del SHA $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+          echo 'La publicacion automatica a Google Sheets/Looker esta pendiente de configurar.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Publicar CSV y JSONL del ciclo de CI
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqa-para-dashboard-${{ github.run_id }}
+          path: reportes-consolidados/
+          retention-days: 30
