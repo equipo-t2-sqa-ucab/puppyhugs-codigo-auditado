@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Normalizador DETERMINISTA JUnit XML -> CSV/JSONL (sin IA y sin secretos).
+"""Normalizador determinista JUnit XML -> CSV/JSONL, con rutas de CI fijas.
 
-Debe ejecutarse con `if: always()` para registrar también errores sin reporte JUnit.
-No se infiere cobertura de CS ni seguridad global a partir del número de pruebas.
+No recibe patrones ni destinos de archivos desde argumentos externos.
+Esto elimina el paso de rutas arbitrarias de CLI a glob/parse/open.
 """
 import argparse
 import csv
-import glob
 import json
 import os
 import sys
@@ -14,20 +13,51 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Las únicas fuentes y destinos permitidos están definidos por el propio pipeline.
+STAGE_PATHS = {
+    "java-unitarias": (
+        Path("puppyhugs-backend/target/surefire-reports"), "TEST-*.xml",
+        Path("reports/unitarias"),
+    ),
+    "seguridad-estatica": (
+        Path("reports/estatica"), "pytest.xml",
+        Path("reports/estatica"),
+    ),
+    "seguridad-http": (
+        Path("reports/http"), "pytest.xml",
+        Path("reports/http"),
+    ),
+}
+MAX_REPORT_BYTES = 5_000_000
 FIELDS = [
-    "timestamp_utc", "repository", "sut_sha", "sqa_suite_sha", "workflow_run_id",
-    "run_attempt", "run_url", "stage", "status", "exit_code", "total",
-    "passed", "failed", "error", "skipped", "xfail", "xml_reports",
+    "timestamp_utc", "repository", "sut_sha", "sut_head_sha", "sqa_suite_sha",
+    "event_name", "workflow_run_id", "run_attempt", "run_url", "stage", "status",
+    "exit_code", "total", "passed", "failed", "error", "skipped", "xfail",
+    "xml_reports",
 ]
 
 
-def load_cases(pattern):
-    paths = sorted(glob.glob(pattern, recursive=True))
-    cases = []
-    parse_errors = []
-    for path in paths:
+def load_cases(stage):
+    directory, filename_pattern, _ = STAGE_PATHS[stage]
+    cases, errors, paths = [], [], []
+    if not directory.is_dir():
+        return paths, cases, errors
+
+    allowed_root = directory.resolve()
+    for candidate in sorted(directory.glob(filename_pattern)):
+        # No seguir enlaces ni admitir archivos fuera del directorio esperado.
+        if candidate.is_symlink() or not candidate.is_file():
+            errors.append({"file": candidate.name, "error": "NO_ES_ARCHIVO_SEGURO"})
+            continue
+        if not candidate.resolve().is_relative_to(allowed_root):
+            errors.append({"file": candidate.name, "error": "FUERA_DIRECTORIO_PERMITIDO"})
+            continue
+        if candidate.stat().st_size > MAX_REPORT_BYTES:
+            errors.append({"file": candidate.name, "error": "REPORTE_DEMASIADO_GRANDE"})
+            continue
+        paths.append(str(candidate))
         try:
-            root = ET.parse(path).getroot()
+            root = ET.parse(candidate).getroot()
             for node in root.iter("testcase"):
                 result = "PASSED"
                 detail = node.find("failure")
@@ -38,7 +68,9 @@ def load_cases(pattern):
                 else:
                     detail = node.find("skipped")
                     if detail is not None:
-                        detail_text = (detail.get("type", "") + " " + detail.get("message", "")).lower()
+                        detail_text = (
+                            detail.get("type", "") + " " + detail.get("message", "")
+                        ).lower()
                         result = "XFAIL" if "xfail" in detail_text else "SKIPPED"
                 cases.append({
                     "case_id": node.get("name", ""),
@@ -47,23 +79,23 @@ def load_cases(pattern):
                     "status": result,
                 })
         except (OSError, ET.ParseError) as exc:
-            parse_errors.append({"file": path, "error": type(exc).__name__})
-    return paths, cases, parse_errors
+            errors.append({"file": candidate.name, "error": type(exc).__name__})
+    return paths, cases, errors
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--stage", required=True)
-    parser.add_argument("--glob", required=True, dest="pattern")
+    parser.add_argument("--stage", choices=sorted(STAGE_PATHS), required=True)
     parser.add_argument("--exit-code", default="")
-    parser.add_argument("--out", required=True)
     args = parser.parse_args()
 
-    out = Path(args.out)
+    _, _, out = STAGE_PATHS[args.stage]
     out.mkdir(parents=True, exist_ok=True)
-    paths, cases, errors = load_cases(args.pattern)
-    counts = {state: sum(1 for x in cases if x["status"] == state)
-              for state in ("PASSED", "FAILED", "ERROR", "SKIPPED", "XFAIL")}
+    paths, cases, errors = load_cases(args.stage)
+    counts = {
+        state: sum(1 for case in cases if case["status"] == state)
+        for state in ("PASSED", "FAILED", "ERROR", "SKIPPED", "XFAIL")
+    }
     if errors:
         status = "REPORTE_INVALIDO"
     elif not paths or not cases:
@@ -79,11 +111,14 @@ def main():
     run_id = os.getenv("GITHUB_RUN_ID", "LOCAL")
     base = f"https://github.com/{repository}/actions/runs/{run_id}" if run_id != "LOCAL" else ""
     stamp = datetime.now(timezone.utc).isoformat()
+    run_sha = os.getenv("GITHUB_SHA", "LOCAL")
     metadata = {
         "timestamp_utc": stamp,
         "repository": repository,
-        "sut_sha": os.getenv("GITHUB_SHA", "LOCAL"),
+        "sut_sha": run_sha,
+        "sut_head_sha": os.getenv("SUT_HEAD_SHA", run_sha),
         "sqa_suite_sha": os.getenv("SQA_TESTS_SHA", "NO_APLICA"),
+        "event_name": os.getenv("GITHUB_EVENT_NAME", "LOCAL"),
         "workflow_run_id": run_id,
         "run_attempt": os.getenv("GITHUB_RUN_ATTEMPT", "1"),
         "run_url": base,
@@ -103,13 +138,18 @@ def main():
     with (out / "cases.jsonl").open("w", encoding="utf-8") as stream:
         for item in cases:
             stream.write(json.dumps({**metadata, **item}, ensure_ascii=False) + "\n")
-    (out / "diagnostics.json").write_text(json.dumps({"parse_errors": errors, "xml_files": paths}, indent=2), encoding="utf-8")
+    (out / "diagnostics.json").write_text(
+        json.dumps({"parse_errors": errors, "xml_files": paths}, indent=2),
+        encoding="utf-8",
+    )
     (out / "summary.md").write_text(
         f"### SQA / {args.stage}\n\n"
-        f"| Estado | Ejecutadas | Aprobadas | Fallidas | Errores | Omitidas | XFAIL |\n"
-        f"|---|---:|---:|---:|---:|---:|---:|\n"
-        f"| {status} | {len(cases)} | {counts['PASSED']} | {counts['FAILED']} | {counts['ERROR']} | {counts['SKIPPED']} | {counts['XFAIL']} |\n\n"
-        f"SUT SHA: `{metadata['sut_sha']}` · Suite SHA: `{metadata['sqa_suite_sha']}`.\n\n",
+        "| Estado | Ejecutadas | Aprobadas | Fallidas | Errores | Omitidas | XFAIL |\n"
+        "|---|---:|---:|---:|---:|---:|---:|\n"
+        f"| {status} | {len(cases)} | {counts['PASSED']} | {counts['FAILED']} "
+        f"| {counts['ERROR']} | {counts['SKIPPED']} | {counts['XFAIL']} |\n\n"
+        f"SUT SHA: `{metadata['sut_sha']}` · Head SHA: `{metadata['sut_head_sha']}`"
+        f" · Suite SHA: `{metadata['sqa_suite_sha']}`.\n\n",
         encoding="utf-8",
     )
     print(json.dumps(summary, ensure_ascii=False))
