@@ -158,7 +158,7 @@ jobs:
           set +e
           # Se excluye GET /api/pagos: el metodo NO existe; HTTP 405 no prueba falta de auth.
           python -m pytest -c sqa-tools/pytest.ini sqa-tools/tests/test_security_api_t2.py \
-            --deselect 'sqa-tools/tests/test_security_api_t2.py::test_cs16_endpoint_restringido_rechaza_anonimo[/api/pagos]' \
+            -k 'not pagos' \
             -q --assert=plain --tb=short --junitxml=reports/http/pytest.xml
           code=$?
           echo "code=$code" >> "$GITHUB_OUTPUT"
