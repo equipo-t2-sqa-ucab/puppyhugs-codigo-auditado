@@ -1,0 +1,13 @@
+# Dependencias completas usadas por pytest/requests en Ubuntu Python 3.12.
+# Versiones exactas; no se permite resolver dependencias transitivas dinámicas.
+# Una revisión posterior puede añadir hashes de wheels para verificación de origen.
+pytest==8.4.2
+requests==2.32.5
+certifi==2025.8.3
+charset-normalizer==3.4.3
+idna==3.10
+iniconfig==2.1.0
+packaging==25.0
+pluggy==1.6.0
+Pygments==2.19.2
+urllib3==2.5.0
