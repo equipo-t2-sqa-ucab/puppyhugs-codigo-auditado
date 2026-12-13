@@ -206,3 +206,10 @@ jobs:
           name: sqa-para-dashboard-${{ github.run_id }}
           path: reportes-consolidados/
           retention-days: 30
+      - name: Publicar métricas en Google Sheets (solo push)
+        if: github.event_name == 'push'
+        env:
+          SQA_SHEETS_WEBAPP_URL: ${{ secrets.SQA_SHEETS_WEBAPP_URL }}
+          SQA_INGEST_TOKEN: ${{ secrets.SQA_INGEST_TOKEN }}
+        run: |
+          python3 scripts/sqa_ci/publish_to_sheets.py
